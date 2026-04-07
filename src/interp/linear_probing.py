@@ -122,6 +122,22 @@ plt.rcParams["axes.labelsize"] = "medium"
 # which axes to mean-pool, and the expected embedding dimension.
 # Modify ``data_subdir`` to point at a different directory if needed.
 
+# Default root for benchmark results (used in last_layer mode)
+_BENCHMARK_RESULTS_DEFAULT = (
+    "/data/project/eeg_foundation/data/benchmark_results/new_results"
+)
+
+# Maps script model name -> benchmark results subdirectory name.
+LAST_LAYER_RESULT_DIRS = {
+    "CbraMod": "CBraMod",
+    "NeuroLM": "NeuroLM",
+    "TOTEM": "TOTEM",
+    "LaBram": "LaBram",
+}
+
+MULTILAYER_MODELS = ["CbraMod", "NeuroLM"]
+LAST_LAYER_MODELS = ["CbraMod", "NeuroLM", "TOTEM", "LaBram"]
+
 MODEL_LAYER_KEYS = {
     "CbraMod": {
         "data_subdir": "CbraMod/multi_layer_embeddings",
@@ -283,13 +299,19 @@ class LinearProber:
         full_cv=True,
         precomputed_splits=None,
         common_sessions=None,
+        mode="multilayer",
+        benchmark_results_dir=_BENCHMARK_RESULTS_DEFAULT,
     ):
         self.data_dir = data_dir
         self.output_dir = output_dir
         self.patient_labels_file = patient_labels_file
         self.marker_csv = marker_csv
         self.reduction = reduction
-        self.models = models or list(MODEL_LAYER_KEYS.keys())
+        self.mode = mode  # "multilayer" or "last_layer"
+        self.benchmark_results_dir = benchmark_results_dir
+        if models is None:
+            models = LAST_LAYER_MODELS if mode == "last_layer" else MULTILAYER_MODELS
+        self.models = models
         self.layers_filter = layers
         self.n_cv_folds = n_cv_folds
         self.random_state = random_state
@@ -311,6 +333,73 @@ class LinearProber:
             return all_layers
         requested = [lyr.strip() for lyr in self.layers_filter.split(",")]
         return [lyr for lyr in requested if lyr in all_layers]
+
+    def _get_layer_keys_for_mode(self, model_name):
+        """Return layer keys to iterate, dispatching on self.mode."""
+        if self.mode == "last_layer":
+            return ["last_layer"]
+        return self._get_layers(model_name)
+
+    def _load_last_layer_embeddings(self, model_name):
+        """Load pre-pooled final-layer embeddings from the MLP_EMBEDDING cache.
+
+        Reads ``embedding.npz["embedding"]`` — already a 1-D vector, no
+        further pooling needed.
+        """
+        result_dir = LAST_LAYER_RESULT_DIRS.get(model_name, model_name)
+        pooled_root = op.join(
+            self.benchmark_results_dir,
+            result_dir,
+            "doc_patients",
+            "MLP_EMBEDDING",
+            "pooled_embeddings",
+        )
+        embeddings = {}
+
+        if not op.isdir(pooled_root):
+            print(
+                f"   [WARN] Pooled embeddings dir not found: {pooled_root}",
+                flush=True,
+            )
+            return embeddings
+
+        for sub_dir in sorted(os.listdir(pooled_root)):
+            sub_path = op.join(pooled_root, sub_dir)
+            if not op.isdir(sub_path) or not sub_dir.startswith("sub-"):
+                continue
+            subject_id = sub_dir.replace("sub-", "")
+            for ses_dir in sorted(os.listdir(sub_path)):
+                ses_path = op.join(sub_path, ses_dir)
+                if not op.isdir(ses_path) or not ses_dir.startswith("ses-"):
+                    continue
+                emb_path = op.join(ses_path, "embedding.npz")
+                if not op.isfile(emb_path):
+                    continue
+                try:
+                    npz = np.load(emb_path)
+                    if "embedding" in npz.files:
+                        data = npz["embedding"]
+                    elif "embeddings" in npz.files:
+                        data = npz["embeddings"]
+                    else:
+                        data = npz[npz.files[0]]
+                    key = f"{subject_id}_{ses_dir}"
+                    embeddings[key] = data.flatten()
+                except Exception as e:
+                    print(f"   [WARN] Failed to load {emb_path}: {e}", flush=True)
+
+        print(
+            f"   [{model_name}/last_layer] Loaded {len(embeddings)} subjects "
+            f"from {pooled_root}",
+            flush=True,
+        )
+        return embeddings
+
+    def _get_embeddings(self, model_name, layer_key):
+        """Dispatch embedding loading based on mode."""
+        if self.mode == "last_layer":
+            return self._load_last_layer_embeddings(model_name)
+        return self._load_pooled_embeddings(model_name, layer_key)
 
     # ------------------------------------------------------------------
     # Pooling
@@ -663,7 +752,7 @@ class LinearProber:
         subjects : list of str
         marker_names : list of str
         """
-        embeddings = self._load_pooled_embeddings(model_name, layer_key)
+        embeddings = self._get_embeddings(model_name, layer_key)
         markers_dict, marker_names = self.load_markers_from_csv()
 
         common = sorted(set(embeddings) & set(markers_dict))
@@ -698,7 +787,7 @@ class LinearProber:
         subjects : list of str
         groups : np.ndarray -- subject-level group IDs
         """
-        embeddings = self._load_pooled_embeddings(model_name, layer_key)
+        embeddings = self._get_embeddings(model_name, layer_key)
         labels_dict = self.load_patient_labels()
 
         common = sorted(set(embeddings) & set(labels_dict))
@@ -935,9 +1024,10 @@ class LinearProber:
 
         for model_name in self.models:
             print(f"\n-- {model_name} --", flush=True)
-            self.pool_and_cache_all(model_name)
+            if self.mode == "multilayer":
+                self.pool_and_cache_all(model_name)
 
-            layers = self._get_layers(model_name)
+            layers = self._get_layer_keys_for_mode(model_name)
             for layer_key in layers:
                 print(f"\n   Layer: {layer_key}", flush=True)
                 try:
@@ -1387,10 +1477,11 @@ class LinearProber:
 
         for model_name in self.models:
             print(f"\n-- {model_name} --", flush=True)
-            self.pool_and_cache_all(model_name)
+            if self.mode == "multilayer":
+                self.pool_and_cache_all(model_name)
             all_results[model_name] = {}
 
-            layers = self._get_layers(model_name)
+            layers = self._get_layer_keys_for_mode(model_name)
             for layer_key in layers:
                 print(f"\n   Layer: {layer_key}", flush=True)
                 try:
@@ -1592,7 +1683,7 @@ class LinearProber:
 
         if op.isdir(reg_root):
             for model_name in self.models:
-                layers = self._get_layers(model_name)
+                layers = self._get_layer_keys_for_mode(model_name)
                 for layer_key in layers:
                     summary_path = op.join(
                         reg_root, layer_key, model_name, "summary.json"
@@ -1642,7 +1733,7 @@ class LinearProber:
             clf_names = ["svm", "kernel_ridge", "random_forest"]
             for model_name in self.models:
                 all_results[model_name] = {}
-                layers = self._get_layers(model_name)
+                layers = self._get_layer_keys_for_mode(model_name)
                 for layer_key in layers:
                     layer_dir = op.join(clf_root, layer_key)
                     if not op.isdir(layer_dir):
@@ -1695,11 +1786,13 @@ class LinearProber:
             :meth:`run_classification`.
         """
         print("=" * 70, flush=True)
-        print("LINEAR PROBING -- Multi-Layer Embedding Analysis", flush=True)
+        print("LINEAR PROBING -- Embedding Analysis", flush=True)
+        print(f"  mode          : {self.mode}", flush=True)
         print(f"  data_dir      : {self.data_dir}", flush=True)
         print(f"  output_dir    : {self.output_dir}", flush=True)
         print(f"  models        : {self.models}", flush=True)
-        print(f"  layers        : {self.layers_filter}", flush=True)
+        if self.mode == "multilayer":
+            print(f"  layers        : {self.layers_filter}", flush=True)
         print(f"  n_cv_folds    : {self.n_cv_folds}", flush=True)
         print(f"  full_cv       : {self.full_cv}", flush=True)
         if self.precomputed_splits is not None:
@@ -1812,15 +1905,37 @@ python linear_probing.py \\
         help="Random seed.",
     )
     parser.add_argument(
+        "--mode",
+        choices=["multilayer", "last_layer"],
+        default="multilayer",
+        help=(
+            "Probing mode. 'multilayer': probe each intermediate layer from "
+            "multi_layer_embeddings (CbraMod/NeuroLM only). 'last_layer': use "
+            "the pre-pooled final-layer embeddings from the MLP_EMBEDDING "
+            "pipeline (all models: CbraMod, NeuroLM, TOTEM, LaBram)."
+        ),
+    )
+    parser.add_argument(
+        "--benchmark-results-dir",
+        default=_BENCHMARK_RESULTS_DEFAULT,
+        help=(
+            "Root of benchmark results (used in last_layer mode). "
+            "Default: %(default)s"
+        ),
+    )
+    parser.add_argument(
         "--models",
         nargs="+",
-        default=["CbraMod", "NeuroLM"],
-        help="Foundation models to probe.",
+        default=None,
+        help=(
+            "Foundation models to probe. Defaults: multilayer → CbraMod NeuroLM; "
+            "last_layer → CbraMod NeuroLM TOTEM LaBram."
+        ),
     )
     parser.add_argument(
         "--layers",
         default="all",
-        help="Comma-separated layer keys or 'all'.",
+        help="Comma-separated layer keys or 'all'. Only used in multilayer mode.",
     )
     parser.add_argument(
         "--skip-regression",
@@ -1883,10 +1998,15 @@ python linear_probing.py \\
 
     args = parser.parse_args()
 
-    # Validate models
-    for m in args.models:
-        if m not in MODEL_LAYER_KEYS:
-            parser.error(f"Unknown model {m!r}. Available: {list(MODEL_LAYER_KEYS)}")
+    # Validate models against the chosen mode
+    valid_models = LAST_LAYER_MODELS if args.mode == "last_layer" else MULTILAYER_MODELS
+    requested_models = args.models or valid_models
+    for m in requested_models:
+        if m not in valid_models:
+            parser.error(
+                f"Model {m!r} not valid for --mode {args.mode}. "
+                f"Valid: {valid_models}"
+            )
 
     subject_ids = None
     if args.subjects:
@@ -1904,8 +2024,6 @@ python linear_probing.py \\
             flush=True,
         )
     elif not args.pool_only and not args.aggregate_only and not args.single_split:
-        # We'll generate splits after collect_classification_data() on first run.
-        # For now, pass None — LinearProber will detect when to generate.
         pass
 
     prober = LinearProber(
@@ -1914,16 +2032,20 @@ python linear_probing.py \\
         patient_labels_file=args.patient_labels,
         marker_csv=args.marker_csv,
         reduction=args.reduction,
-        models=args.models,
+        models=requested_models,
         layers=args.layers,
         n_cv_folds=args.n_cv_folds,
         random_state=args.random_state,
         full_cv=not args.single_split,
         precomputed_splits=precomputed_splits,
         common_sessions=common_sessions,
+        mode=args.mode,
+        benchmark_results_dir=args.benchmark_results_dir,
     )
 
     if args.pool_only:
+        if args.mode == "last_layer":
+            parser.error("--pool-only is only valid in multilayer mode.")
         print("=" * 70, flush=True)
         print("POOL-ONLY MODE — saving (n_channels, emb_dim) to disk", flush=True)
         print("=" * 70, flush=True)
