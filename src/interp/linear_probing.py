@@ -46,8 +46,6 @@ Usage
         --output-dir /path/to/results \\
         --patient-labels /path/to/patient_labels_with_controls.csv \\
         --marker-csv /path/to/baseline_stable_20210128_scalars.csv
-
-Author: Trinidad Borrell <trinidad.borrell@gmail.com>
 """
 
 import argparse
@@ -65,6 +63,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from scipy.stats import pearsonr
+from sklearn.decomposition import PCA
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import Ridge
 from sklearn.metrics import (
@@ -79,9 +78,15 @@ from sklearn.model_selection import (
     GroupShuffleSplit,
     StratifiedGroupKFold,
 )
+from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import LabelEncoder, StandardScaler
 from sklearn.svm import SVC
+
+try:
+    from xgboost import XGBClassifier
+except ImportError:
+    XGBClassifier = None
 
 # Import KernelRidgeClassifier with fallback for direct execution
 try:
@@ -431,14 +436,31 @@ class LinearProber:
         common_sessions=None,
         mode="multilayer",
         benchmark_results_dir=_BENCHMARK_RESULTS_DEFAULT,
+        classifiers=("svm", "kernel_ridge", "random_forest"),
+        pca=False,
+        pca_components=27,
+        n_repeats=1,
+        pool_cache_root=None,
+        cv_output_subdir=None,
     ):
         self.data_dir = data_dir
         self.output_dir = output_dir
+        # Pool cache root: where pooled_chan_layers.npz files are read/written.
+        # Defaults to output_dir. Override when classification outputs go to a
+        # different tree than the pre-built embedding cache (e.g. paper_results
+        # outputs while reusing new_results pooled cache for LaBram/NeuroLM).
+        self.pool_cache_root = pool_cache_root if pool_cache_root else output_dir
+        # Override the cv-output dirname for shard runs (e.g. nested_cv_shard/repeat_007).
+        self.cv_output_subdir = cv_output_subdir
         self.patient_labels_file = patient_labels_file
         self.marker_csv = marker_csv
         self.reduction = reduction
         self.mode = mode  # "multilayer" or "last_layer"
         self.benchmark_results_dir = benchmark_results_dir
+        self.classifiers = tuple(classifiers)
+        self.pca = bool(pca)
+        self.pca_components = int(pca_components)
+        self.n_repeats = int(n_repeats)
         if models is None:
             models = LAST_LAYER_MODELS if mode == "last_layer" else MULTILAYER_MODELS
         self.models = models
@@ -599,7 +621,7 @@ class LinearProber:
         """
         config = MODEL_LAYER_KEYS[model_name]
         emb_dir = config.get("abs_data_dir", op.join(self.data_dir, config["data_subdir"]))
-        cache_root = op.join(self.output_dir, "pooled_embeddings", model_name)
+        cache_root = op.join(self.pool_cache_root, "pooled_embeddings", model_name)
 
         if not op.isdir(emb_dir):
             if op.isdir(cache_root):
@@ -728,7 +750,7 @@ class LinearProber:
             Mapping ``"SubjectID_ses-NN"`` -> 1-D pooled embedding.
         """
         config = MODEL_LAYER_KEYS[model_name]
-        cache_root = op.join(self.output_dir, "pooled_embeddings", model_name)
+        cache_root = op.join(self.pool_cache_root, "pooled_embeddings", model_name)
         embeddings = {}
 
         if not op.isdir(cache_root):
@@ -1348,7 +1370,7 @@ class LinearProber:
             ]
         )
         best_model.fit(X_train, y_train)
-        return best_model, best_params
+        return best_model, best_params, best_score
 
     def _grid_search_rf(self, X_train, y_train, groups_train, inner_splits=None):
         """Inner CV grid search for Random Forest."""
@@ -1391,7 +1413,7 @@ class LinearProber:
             n_jobs=-1,
         )
         best_model.fit(X_train, y_train)
-        return best_model, best_params
+        return best_model, best_params, best_score
 
     def _grid_search_kr(self, X_train, y_train, groups_train, inner_splits=None):
         """Inner CV grid search for Kernel Ridge (binary)."""
@@ -1425,7 +1447,78 @@ class LinearProber:
             gamma=best_params["gamma"],
         )
         best_model.fit(X_train, y_train)
-        return best_model, best_params
+        return best_model, best_params, best_score
+
+    def _grid_search_mlp(self, X_train, y_train, groups_train, inner_splits=None):
+        """Inner CV grid search for MLP."""
+        cv_iter = self._get_inner_cv_iter(X_train, y_train, groups_train, inner_splits)
+        pipe = Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                (
+                    "mlp",
+                    MLPClassifier(
+                        max_iter=500,
+                        early_stopping=True,
+                        random_state=self.random_state,
+                    ),
+                ),
+            ]
+        )
+        param_grid = {
+            "mlp__hidden_layer_sizes": [(64,), (128,), (64, 32)],
+            "mlp__alpha": [1e-4, 1e-3, 1e-2],
+            "mlp__learning_rate_init": [1e-3, 1e-2],
+        }
+        from sklearn.model_selection import GridSearchCV
+
+        gs = GridSearchCV(
+            pipe,
+            param_grid,
+            cv=cv_iter,
+            scoring="balanced_accuracy",
+            n_jobs=1,
+            refit=True,
+        )
+        gs.fit(X_train, y_train)
+        return gs.best_estimator_, gs.best_params_, gs.best_score_
+
+    def _grid_search_xgb(self, X_train, y_train, groups_train, inner_splits=None):
+        """Inner CV grid search for XGBoost."""
+        if XGBClassifier is None:
+            raise ImportError("xgboost is not installed. Run: pip install xgboost>=2.0")
+        cv_iter = self._get_inner_cv_iter(X_train, y_train, groups_train, inner_splits)
+        pipe = Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                (
+                    "xgb",
+                    XGBClassifier(
+                        eval_metric="logloss",
+                        n_jobs=4,
+                        random_state=self.random_state,
+                    ),
+                ),
+            ]
+        )
+        param_grid = {
+            "xgb__n_estimators": [100, 300],
+            "xgb__max_depth": [3, 6],
+            "xgb__learning_rate": [0.05, 0.1],
+            "xgb__subsample": [0.8, 1.0],
+        }
+        from sklearn.model_selection import GridSearchCV
+
+        gs = GridSearchCV(
+            pipe,
+            param_grid,
+            cv=cv_iter,
+            scoring="balanced_accuracy",
+            n_jobs=1,
+            refit=True,
+        )
+        gs.fit(X_train, y_train)
+        return gs.best_estimator_, gs.best_params_, gs.best_score_
 
     def _predict_model(self, model, X):
         """Get predictions and probabilities from a trained model.
@@ -1436,9 +1529,14 @@ class LinearProber:
         preds : np.ndarray -- binary predictions
         """
         if isinstance(model, Pipeline):
-            # SVM pipeline
-            probs = model.decision_function(X)
-            preds = model.predict(X)
+            if "svc" in model.named_steps:
+                probs = model.decision_function(X)
+                preds = model.predict(X)
+            else:
+                # MLP or XGBoost pipeline — use predict_proba
+                proba = model.predict_proba(X)
+                probs = proba[:, 1]
+                preds = (probs >= 0.5).astype(int)
         elif isinstance(model, RandomForestClassifier):
             proba = model.predict_proba(X)
             probs = proba[:, 1]
@@ -1465,11 +1563,14 @@ class LinearProber:
         results : dict
             ``{classifier_name: {auc_mean, auc_std, bal_acc_mean, ...}}``
         """
-        classifiers = {
+        _all_clf_fns = {
             "svm": self._grid_search_svm,
             "kernel_ridge": self._grid_search_kr,
             "random_forest": self._grid_search_rf,
+            "mlp": self._grid_search_mlp,
+            "xgboost": self._grid_search_xgb,
         }
+        classifiers = {k: v for k, v in _all_clf_fns.items() if k in self.classifiers}
 
         # ── Build fold iterator ──────────────────────────────────────────────
         if self.precomputed_splits is not None and self.common_sessions is not None:
@@ -1550,11 +1651,19 @@ class LinearProber:
                 flush=True,
             )
 
+            # Per-fold PCA (train-only fit to avoid leakage).
+            if self.pca:
+                pca_obj = PCA(n_components=min(self.pca_components, X_train.shape[1]))
+                X_train_in = pca_obj.fit_transform(X_train)
+                X_test_in = pca_obj.transform(X_test)
+            else:
+                X_train_in, X_test_in = X_train, X_test
+
             for clf_name, grid_fn in classifiers.items():
                 try:
-                    model, _ = grid_fn(X_train, y_train, groups_train,
-                                       inner_splits=inner_splits)
-                    probs, preds = self._predict_model(model, X_test)
+                    model, _, _ = grid_fn(X_train_in, y_train, groups_train,
+                                          inner_splits=inner_splits)
+                    probs, preds = self._predict_model(model, X_test_in)
                     accum[clf_name]["y_true"].append(y_test)
                     accum[clf_name]["y_pred"].append(preds)
                     accum[clf_name]["y_proba"].append(probs)
@@ -1599,6 +1708,147 @@ class LinearProber:
 
         return results
 
+    def run_repeated_cv_for_layer(self, model_name, layer_key, X, y, subjects, n_repeats=20):
+        """Repeated nested CV with per-fold classifier selection for one layer.
+
+        Each repeat uses seed = random_state + repeat_idx for genuinely different
+        folds. Returns an aggregate result dict in macro_average format plus the
+        per-repeat manifest list (for matching downstream pipelines).
+        """
+        _all_clf_fns = {
+            "svm": self._grid_search_svm,
+            "kernel_ridge": self._grid_search_kr,
+            "random_forest": self._grid_search_rf,
+            "mlp": self._grid_search_mlp,
+            "xgboost": self._grid_search_xgb,
+        }
+        classifiers = {k: v for k, v in _all_clf_fns.items() if k in self.classifiers}
+
+        groups = np.array([s.split("_ses-")[0] for s in subjects])
+        n_unique = len(np.unique(groups))
+        effective_folds = min(self.n_cv_folds, n_unique)
+
+        if effective_folds < 2:
+            print(f"   [SKIP] Only {n_unique} unique subjects, need >= 2", flush=True)
+            return {}, []
+
+        all_fold_metrics = []
+        manifest_repeats = []
+        clf_selection_counts = {k: 0 for k in classifiers}
+
+        for repeat_idx in range(n_repeats):
+            seed = self.random_state + repeat_idx
+            sgkf = StratifiedGroupKFold(
+                n_splits=effective_folds, shuffle=True, random_state=seed
+            )
+            folds = [
+                {"train_idx": tr.tolist(), "test_idx": te.tolist()}
+                for tr, te in sgkf.split(X, y, groups=groups)
+            ]
+
+            for fold_idx, fold in enumerate(folds):
+                check_no_subject_leakage(
+                    groups,
+                    np.array(fold["train_idx"]),
+                    np.array(fold["test_idx"]),
+                    label=f"layer {layer_key} r{repeat_idx} f{fold_idx}",
+                )
+
+            repeat_best_clf_per_fold = []
+
+            for fold_idx, fold in enumerate(folds):
+                train_idx = np.array(fold["train_idx"])
+                test_idx = np.array(fold["test_idx"])
+                X_train, X_test = X[train_idx], X[test_idx]
+                y_train, y_test = y[train_idx], y[test_idx]
+                groups_train = groups[train_idx]
+
+                print(
+                    f"      Repeat {repeat_idx + 1}/{n_repeats}  "
+                    f"Fold {fold_idx + 1}/{effective_folds} "
+                    f"(train={len(train_idx)}, test={len(test_idx)})",
+                    flush=True,
+                )
+
+                if self.pca:
+                    pca_obj = PCA(n_components=min(self.pca_components, X_train.shape[1]))
+                    X_train_in = pca_obj.fit_transform(X_train)
+                    X_test_in = pca_obj.transform(X_test)
+                else:
+                    X_train_in, X_test_in = X_train, X_test
+
+                fold_inner_scores = {}
+                fold_probas = {}
+
+                for clf_name, grid_fn in classifiers.items():
+                    try:
+                        model, _, inner_score = grid_fn(
+                            X_train_in, y_train, groups_train
+                        )
+                        probs, preds = self._predict_model(model, X_test_in)
+                        fold_inner_scores[clf_name] = inner_score
+                        fold_probas[clf_name] = (probs, preds)
+                    except Exception as e:
+                        print(
+                            f"      [WARN] {clf_name} r{repeat_idx} f{fold_idx}: {e}",
+                            flush=True,
+                        )
+
+                if not fold_inner_scores:
+                    repeat_best_clf_per_fold.append(None)
+                    continue
+
+                best_clf_name = max(fold_inner_scores, key=fold_inner_scores.get)
+                repeat_best_clf_per_fold.append(best_clf_name)
+                clf_selection_counts[best_clf_name] = (
+                    clf_selection_counts.get(best_clf_name, 0) + 1
+                )
+
+                probs, preds = fold_probas[best_clf_name]
+                n_classes = len(np.unique(y_test))
+                if n_classes == 2:
+                    try:
+                        fold_auc = float(roc_auc_score(y_test, probs))
+                    except Exception:
+                        fold_auc = float(balanced_accuracy_score(y_test, preds))
+                else:
+                    fold_auc = float(balanced_accuracy_score(y_test, preds))
+
+                all_fold_metrics.append(
+                    {
+                        "repeat": repeat_idx,
+                        "fold": fold_idx,
+                        "auc_score": fold_auc,
+                        "classifier": best_clf_name,
+                    }
+                )
+
+            manifest_repeats.append(
+                {
+                    "repeat_idx": repeat_idx,
+                    "random_state": seed,
+                    "folds": folds,
+                    "best_clf_per_fold": repeat_best_clf_per_fold,
+                }
+            )
+
+        all_aucs = [m["auc_score"] for m in all_fold_metrics]
+        auc_mean = float(np.mean(all_aucs)) if all_aucs else None
+        auc_std = float(np.std(all_aucs)) if all_aucs else None
+
+        result = {
+            "auc_mean": auc_mean,
+            "auc_std": auc_std,
+            "n_repeats": n_repeats,
+            "n_folds": effective_folds,
+            "macro_average": {
+                "auc_score": {"mean": auc_mean, "std": auc_std},
+                "per_fold_metrics": all_fold_metrics,
+            },
+            "classifier_selection_counts": clf_selection_counts,
+        }
+        return result, manifest_repeats
+
     def _maybe_generate_and_save_splits(
         self, subjects, y, groups, save_splits_to=None
     ):
@@ -1640,17 +1890,22 @@ class LinearProber:
     def run_classification(self, save_splits_to=None):
         """Run nested CV classification for all models and layers.
 
+        When ``self.n_repeats > 1``, uses :meth:`run_repeated_cv_for_layer` and
+        saves results to ``nested_cv_repeated/best_clf/{layer}/{model}_results.json``
+        plus a per-model ``cv_split_manifest_{model}.json``.  Single-repeat runs
+        preserve existing behavior.
+
         Parameters
         ----------
         save_splits_to : str or None
             Path to save generated CV splits.  Only used when
-            ``self.precomputed_splits`` is None.
+            ``self.precomputed_splits`` is None (single-repeat path).
         """
         print("\n" + "=" * 70, flush=True)
         print("NESTED CV CLASSIFICATION (embedding -> CRS)", flush=True)
+        print(f"  n_repeats: {self.n_repeats}", flush=True)
         print("=" * 70, flush=True)
 
-        # {model: {layer: {clf: {auc_mean, ...}}}}
         all_results = {}
 
         for model_name in self.models:
@@ -1660,6 +1915,10 @@ class LinearProber:
             all_results[model_name] = {}
 
             layers = self._get_layer_keys_for_mode(model_name)
+
+            # Per-model manifest accumulator (repeated path only)
+            model_manifest_repeats_per_layer = {}
+
             for layer_key in layers:
                 print(f"\n   Layer: {layer_key}", flush=True)
                 try:
@@ -1670,49 +1929,103 @@ class LinearProber:
                     print(f"   [SKIP] {e}", flush=True)
                     continue
 
-                # Auto-generate splits on the first successful data collection
-                if self.full_cv and self.precomputed_splits is None:
-                    self._maybe_generate_and_save_splits(
-                        subjects, y, groups, save_splits_to=save_splits_to
+                if self.n_repeats > 1:
+                    # ── Repeated CV path ──────────────────────────────────────
+                    result, manifest_repeats = self.run_repeated_cv_for_layer(
+                        model_name, layer_key, X, y, subjects,
+                        n_repeats=self.n_repeats,
                     )
+                    if not result:
+                        continue
 
-                results = self.run_classification_for_layer(
-                    model_name, layer_key, X, y, subjects, groups
+                    all_results[model_name][layer_key] = {"best_clf": result}
+                    model_manifest_repeats_per_layer[layer_key] = manifest_repeats
+
+                    pca_tag = f"pca{self.pca_components}" if self.pca else "no_pca"
+                    cv_root = self.cv_output_subdir or "nested_cv_repeated"
+                    layer_dir = op.join(
+                        self.output_dir,
+                        cv_root, "best_clf", pca_tag, layer_key,
+                    )
+                    os.makedirs(layer_dir, exist_ok=True)
+                    out_path = op.join(layer_dir, f"{model_name}_results.json")
+                    with open(out_path, "w") as f:
+                        json.dump(result, f, indent=2)
+
+                    auc = result.get("auc_mean")
+                    auc_s = f"{auc:.3f}" if auc is not None else "N/A"
+                    print(f"   best_clf AUC={auc_s}  → {out_path}", flush=True)
+
+                else:
+                    # ── Single-repeat path (existing behavior) ─────────────
+                    if self.full_cv and self.precomputed_splits is None:
+                        self._maybe_generate_and_save_splits(
+                            subjects, y, groups, save_splits_to=save_splits_to
+                        )
+
+                    results = self.run_classification_for_layer(
+                        model_name, layer_key, X, y, subjects, groups
+                    )
+                    all_results[model_name][layer_key] = results
+
+                    clf_subdir = (
+                        op.join("classification", f"pca{self.pca_components}", layer_key)
+                        if self.pca
+                        else op.join("classification", layer_key)
+                    )
+                    layer_dir = op.join(self.output_dir, clf_subdir)
+                    os.makedirs(layer_dir, exist_ok=True)
+                    for clf_name, clf_results in results.items():
+                        clf_path = op.join(
+                            layer_dir, f"{clf_name}_{model_name}_results.json"
+                        )
+                        with open(clf_path, "w") as f:
+                            json.dump(clf_results, f, indent=2)
+
+                    parts = []
+                    for c, r in results.items():
+                        auc = r.get("auc_mean")
+                        parts.append(
+                            f"{c}: AUC={auc:.3f}" if auc is not None else f"{c}: AUC=N/A"
+                        )
+                    print(f"   Results: {', '.join(parts)}", flush=True)
+
+            # Save per-model manifest (repeated path)
+            if self.n_repeats > 1 and model_manifest_repeats_per_layer:
+                cv_root = self.cv_output_subdir or "nested_cv_repeated"
+                manifest_path = op.join(
+                    self.output_dir,
+                    cv_root,
+                    f"cv_split_manifest_{model_name}.json",
                 )
-                all_results[model_name][layer_key] = results
+                os.makedirs(op.dirname(manifest_path), exist_ok=True)
+                manifest_data = {
+                    "model": model_name,
+                    "n_repeats": self.n_repeats,
+                    "n_cv_folds": self.n_cv_folds,
+                    "random_state": self.random_state,
+                    "layers": model_manifest_repeats_per_layer,
+                }
+                with open(manifest_path, "w") as f:
+                    json.dump(manifest_data, f, indent=2)
+                print(f"   Manifest saved: {manifest_path}", flush=True)
 
-                # Save per-layer results iteratively
-                layer_dir = op.join(self.output_dir, "classification", layer_key)
-                os.makedirs(layer_dir, exist_ok=True)
-                for clf_name, clf_results in results.items():
-                    clf_path = op.join(
-                        layer_dir,
-                        f"{clf_name}_{model_name}_results.json",
-                    )
-                    with open(clf_path, "w") as f:
-                        json.dump(clf_results, f, indent=2)
-
-                # Print summary line
-                parts = []
-                for c, r in results.items():
-                    auc = r.get("auc_mean")
-                    if auc is not None:
-                        parts.append(f"{c}: AUC={auc:.3f}")
-                    else:
-                        parts.append(f"{c}: AUC=N/A")
-                print(f"   Results: {', '.join(parts)}", flush=True)
-
-        # Save aggregated classification summary
+        # Save aggregated summary
+        if self.n_repeats > 1:
+            summary_subdir = self.cv_output_subdir or "nested_cv_repeated"
+        else:
+            summary_subdir = "classification"
         summary_path = op.join(
-            self.output_dir, "classification", "classification_summary.json"
+            self.output_dir, summary_subdir, "classification_summary.json"
         )
         os.makedirs(op.dirname(summary_path), exist_ok=True)
         with open(summary_path, "w") as f:
             json.dump(all_results, f, indent=2)
         print(f"\n   Classification summary: {summary_path}", flush=True)
 
-        # Plot
-        self._plot_classification_summary(all_results)
+        # Plot (only single-repeat path for now; repeated results plotted via plot3b.py)
+        if self.n_repeats == 1:
+            self._plot_classification_summary(all_results)
 
     # ------------------------------------------------------------------
     # Plotting
@@ -1773,16 +2086,22 @@ class LinearProber:
         if not all_results:
             return
 
-        clf_names = ["svm", "kernel_ridge", "random_forest"]
+        clf_names = sorted(
+            {clf for m_res in all_results.values() for l_res in m_res.values() for clf in l_res}
+        ) or ["svm", "kernel_ridge", "random_forest", "mlp", "xgboost"]
         clf_labels = {
             "svm": "SVM",
             "kernel_ridge": "KernelRidge",
             "random_forest": "RandomForest",
+            "mlp": "MLP",
+            "xgboost": "XGBoost",
         }
         clf_colors = {
             "svm": "#1f77b4",
             "kernel_ridge": "#ff7f0e",
             "random_forest": "#2ca02c",
+            "mlp": "#9467bd",
+            "xgboost": "#8c564b",
         }
 
         for model_name, layer_results in all_results.items():
@@ -1908,7 +2227,7 @@ class LinearProber:
         all_results = {}
 
         if op.isdir(clf_root):
-            clf_names = ["svm", "kernel_ridge", "random_forest"]
+            clf_names = ["svm", "kernel_ridge", "random_forest", "mlp", "xgboost"]
             for model_name in self.models:
                 all_results[model_name] = {}
                 layers = self._get_layer_keys_for_mode(model_name)
@@ -1972,6 +2291,7 @@ class LinearProber:
         if self.mode == "multilayer":
             print(f"  layers        : {self.layers_filter}", flush=True)
         print(f"  n_cv_folds    : {self.n_cv_folds}", flush=True)
+        print(f"  n_repeats     : {self.n_repeats}", flush=True)
         print(f"  full_cv       : {self.full_cv}", flush=True)
         if self.precomputed_splits is not None:
             print(f"  splits        : {len(self.precomputed_splits)} pre-computed folds", flush=True)
@@ -2173,6 +2493,65 @@ python linear_probing.py \\
             "{output_dir}/cv_splits/linear_probing_crs_{timestamp}.json."
         ),
     )
+    parser.add_argument(
+        "--classifiers",
+        nargs="+",
+        default=["svm", "kernel_ridge", "random_forest"],
+        choices=["svm", "kernel_ridge", "random_forest", "mlp", "xgboost"],
+        help=(
+            "Classifiers to run for nested CV classification. "
+            "Default: svm kernel_ridge random_forest."
+        ),
+    )
+    parser.add_argument(
+        "--pca",
+        action="store_true",
+        default=False,
+        help=(
+            "Apply per-fold train-only PCA before classification. "
+            "Outputs land under classification/pca{N}/ subdirectory."
+        ),
+    )
+    parser.add_argument(
+        "--pca-components",
+        type=int,
+        default=27,
+        help="Number of PCA components when --pca is set (default: 27).",
+    )
+    parser.add_argument(
+        "--pool-cache-root",
+        type=str,
+        default=None,
+        dest="pool_cache_root",
+        help=(
+            "Root directory for reading/writing pooled embedding caches "
+            "(default: same as --output-dir). Override when classification "
+            "outputs go to paper_results/ but cached embeddings already exist "
+            "in new_results/LINEAR_PROBING (e.g. for LaBram/NeuroLM whose raw "
+            "multi-layer files are no longer at the configured data_subdir)."
+        ),
+    )
+    parser.add_argument(
+        "--cv-output-subdir",
+        default=None,
+        dest="cv_output_subdir",
+        help=(
+            "Override the cv output subdirectory name. Used by shard submits "
+            "to write each repeat to its own dir (e.g. nested_cv_shard/repeat_007). "
+            "Defaults to 'nested_cv_repeated' when n_repeats > 1."
+        ),
+    )
+    parser.add_argument(
+        "--n-repeats",
+        type=int,
+        default=20,
+        dest="n_repeats",
+        help=(
+            "Number of repeated nested CV runs (default: 20). "
+            "When > 1, results go to nested_cv_repeated/best_clf/ with per-fold "
+            "classifier selection. Use --n-repeats 1 for single-pass legacy mode."
+        ),
+    )
 
     args = parser.parse_args()
 
@@ -2219,6 +2598,12 @@ python linear_probing.py \\
         common_sessions=common_sessions,
         mode=args.mode,
         benchmark_results_dir=args.benchmark_results_dir,
+        classifiers=args.classifiers,
+        pca=args.pca,
+        pca_components=args.pca_components,
+        n_repeats=args.n_repeats,
+        pool_cache_root=args.pool_cache_root,
+        cv_output_subdir=args.cv_output_subdir,
     )
 
     if args.pool_only:
