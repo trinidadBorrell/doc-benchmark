@@ -8,10 +8,6 @@
 .vscode/
 .DS_Store
 
-# ── Claude Code internals (not part of the release) ───────────────────────
-.claude/
-CLAUDE.md
-
 # ── Run-time outputs and caches (re-created by the pipeline) ──────────────
 results/
 cv_splits/
